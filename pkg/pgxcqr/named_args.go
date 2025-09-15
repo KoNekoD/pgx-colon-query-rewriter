@@ -10,10 +10,30 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// NamedArgs can be used as the first argument to a query method. It will replace every '@' named placeholder with a '$'
+// ordinal placeholder and construct the appropriate arguments.
+//
+// For example, the following two queries are equivalent:
+//
+//	conn.Query(ctx, "select * from widgets where foo = @foo and bar = @bar", pgx.NamedArgs{"foo": 1, "bar": 2})
+//	conn.Query(ctx, "select * from widgets where foo = $1 and bar = $2", 1, 2)
+//
+// Named placeholders are case-sensitive and must start with a letter or underscore. Subsequent characters can be
+// letters, numbers, or underscores.
+type NamedArgs map[string]any
+
+// RewriteQuery implements the QueryRewriter interface.
+func (a NamedArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
+	return rewriteQuery(a, sql, false)
+}
+
+// StrictNamedArgs can be used in the same way as NamedArgs, but provided arguments are also checked to include all
+// named arguments that the sql query uses, and no extra arguments.
 type StrictNamedArgs map[string]any
 
+// RewriteQuery implements the QueryRewriter interface.
 func (a StrictNamedArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
-	return rewriteQuery(a, sql)
+	return rewriteQuery(a, sql, true)
 }
 
 type namedArg string
@@ -31,7 +51,7 @@ type sqlLexer struct {
 
 type stateFn func(*sqlLexer) stateFn
 
-func rewriteQuery(na map[string]any, sql string) (newSQL string, newArgs []any, err error) {
+func rewriteQuery(na map[string]any, sql string, isStrict bool) (newSQL string, newArgs []any, err error) {
 	l := &sqlLexer{
 		src:           sql,
 		stateFn:       rawState,
@@ -57,14 +77,16 @@ func rewriteQuery(na map[string]any, sql string) (newSQL string, newArgs []any, 
 	for name, ordinal := range l.nameToOrdinal {
 		var found bool
 		newArgs[ordinal-1], found = na[string(name)]
-		if !found {
+		if isStrict && !found {
 			return "", nil, fmt.Errorf("argument %s found in sql query but not present in StrictNamedArgs", name)
 		}
 	}
 
-	for name := range na {
-		if _, found := l.nameToOrdinal[namedArg(name)]; !found {
-			return "", nil, fmt.Errorf("argument %s of StrictNamedArgs not found in sql query", name)
+	if isStrict {
+		for name := range na {
+			if _, found := l.nameToOrdinal[namedArg(name)]; !found {
+				return "", nil, fmt.Errorf("argument %s of StrictNamedArgs not found in sql query", name)
+			}
 		}
 	}
 
@@ -93,7 +115,7 @@ func rawState(l *sqlLexer) stateFn {
 			if l.pos > 1 {
 				prevRune, _ = utf8.DecodeRuneInString(l.src[l.pos-2:])
 			}
-			if nextRune != ':' && prevRune != ':' && (isLetter(nextRune) || nextRune == '_') {
+			if prevRune != ':' && (isLetter(nextRune) || nextRune == '_') {
 				if l.pos-l.start > 0 {
 					l.parts = append(l.parts, l.src[l.start:l.pos-width])
 				}
